@@ -1,0 +1,37 @@
+import json
+from datetime import datetime
+import pandas as pd
+
+
+def parse_sessions(df: pd.DataFrame) -> pd.DataFrame:
+    rows = []
+    for _, row in df.iterrows():
+        start_str, duration, pages_raw = json.loads(row['session'])
+        start_dt = datetime.fromisoformat(start_str)
+        pages = [(page, datetime.fromisoformat(ts)) for page, ts in pages_raw]
+
+        conv_times = [ts for page, ts in pages if page == 'conversion']
+        conversion_dt = min(conv_times) if conv_times else None
+
+        rows.append({
+            'user_id': row['user_id'],
+            'start_dt': start_dt,
+            'date': start_dt.date(),
+            'duration': duration,
+            'pages': pages,
+            'conversion_dt': conversion_dt,
+        })
+    return pd.DataFrame(rows)
+
+
+sessions_df = parse_sessions(df)
+
+
+def get_time_to_conversion(data: pd.DataFrame) -> float:
+    converted = data.dropna(subset=['conversion_dt'])
+    diffs = (converted['conversion_dt'] - converted['start_dt']).dt.total_seconds()
+    return round(float(diffs.mean()), 2)
+
+
+res = get_time_to_conversion(sessions_df)
+res
