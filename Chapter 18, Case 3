@@ -1,3 +1,4 @@
+# Задание 1
 import json
 from datetime import datetime
 import pandas as pd
@@ -35,3 +36,29 @@ def get_time_to_conversion(data: pd.DataFrame) -> float:
 
 res = get_time_to_conversion(sessions_df)
 res
+
+№Задание 2
+def get_session_duration(data: pd.DataFrame) -> float:
+    return round(float(data['duration'].mean()), 2)
+
+
+res2 = get_session_duration(sessions_df)
+res2
+
+№Задание 3
+def get_daily_session_count(data: pd.DataFrame) -> float:
+    daily_counts = data.groupby(['user_id', 'date']).size()
+    return round(float(daily_counts.mean()), 2)
+
+
+res3 = get_daily_session_count(sessions_df)
+res3
+
+№Задание 4
+def get_average_session_count(data: pd.DataFrame) -> float:
+    user_counts = data.groupby('user_id').size()
+    return round(float(user_counts.mean()), 2)
+
+
+res4 = get_average_session_count(sessions_df)
+res4
