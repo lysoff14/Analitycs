@@ -1,0 +1,65 @@
+class Task:
+    def __init__(self, task_id, name, description, status, duration):
+        self.task_id = task_id
+        self.name = name
+        self.description = description
+        self.status = status
+        self.duration = duration
+
+    def get_name(self):
+        return self.name
+
+
+class Project:
+    def __init__(self):
+        self.tasks = []
+
+    def add_task(self, task):
+        self.tasks.append(task)
+
+    # удаляем задачу по id через генератор списка
+    def remove_task(self, task_id):
+        self.tasks = [task for task in self.tasks if task.task_id != task_id]
+
+    def get_all_tasks(self):
+        return self.tasks
+
+    # делаем проект итерируемым
+    def __iter__(self):
+        return iter(self.tasks)
+
+
+class Analysis:
+    @staticmethod
+    def count_tasks(project):
+        return len(project.get_all_tasks())
+
+    @staticmethod
+    def count_tasks_by_status(project, status):
+        return sum(1 for task in project if task.status == status)
+
+    @staticmethod
+    def find_longest_task(project):
+        tasks = project.get_all_tasks()
+        if not tasks:
+            return None
+        return max(tasks, key=lambda task: task.duration)
+
+
+class EnhancedAnalysis(Analysis):
+    @staticmethod
+    def find_tasks_with_keywords(project, keywords):
+        # на случай, если передали одну строку вместо списка
+        if isinstance(keywords, str):
+            keywords = [keywords]
+
+        words = [w.lower() for w in keywords]
+        result = []
+
+        # ищем совпадения без учета регистра в названии и описании
+        for task in project:
+            text = f"{task.name} {task.description}".lower()
+            if any(w in text for w in words):
+                result.append(task)
+
+        return result
