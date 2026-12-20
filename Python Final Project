@@ -1,0 +1,276 @@
+import ast
+import logging
+import os
+from datetime import datetime, timedelta, timezone
+
+import psycopg2
+import requests
+from psycopg2.extras import execute_values
+
+
+LOG_DIR = "logs"
+API_URL = "https://api.itresume.ru/statistics/"
+API_PARAMS = {
+    "client": "Skillfactory",
+    "client_key": "M2MGWS",
+    "start": "2023-05-31 09:00:00.000000",
+    "end": "2023-05-31 10:00:00.000000",
+}
+
+DB_CONFIG = {
+    "host": "localhost",
+    "port": 5432,
+    "database": "postgres",
+    "user": "postgres",
+    "password": "password",
+}
+
+
+def setup_logging(log_dir):
+    os.makedirs(log_dir, exist_ok=True)
+
+    # Оставляем сегодняшний лог и логи за два предыдущих дня.
+    cutoff_date = datetime.now().date() - timedelta(days=2)
+
+    for filename in os.listdir(log_dir):
+        if not filename.endswith(".log"):
+            continue
+
+        try:
+            file_date = datetime.strptime(filename[:-4], "%Y-%m-%d").date()
+        except ValueError:
+            continue
+
+        path = os.path.join(log_dir, filename)
+        if file_date < cutoff_date and os.path.isfile(path):
+            os.remove(path)
+
+    log_file = os.path.join(log_dir, f"{datetime.now():%Y-%m-%d}.log")
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s | %(levelname)s | %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+        handlers=[
+            logging.FileHandler(log_file, encoding="utf-8"),
+            logging.StreamHandler()
+        ]
+    )
+
+
+def fetch_data_from_api(url, params):
+    logging.info("Началось скачивание данных")
+
+    try:
+        response = requests.get(url, params=params, timeout=30)
+    except requests.exceptions.RequestException as error:
+        logging.error("Не удалось получить данные: %s", type(error).__name__)
+        return None
+
+    if response.status_code != 200:
+        logging.error("Ошибка API. Status code: %s", response.status_code)
+        return None
+
+    try:
+        data = response.json()
+    except ValueError:
+        logging.error("API вернул некорректный JSON")
+        return None
+
+    if not isinstance(data, list):
+        logging.error("В ответе API ожидался список")
+        return None
+
+    logging.info("Скачивание завершено. Получено записей: %s", len(data))
+    return data
+
+
+def parse_passback_params(raw):
+    # В ответе API словарь может быть записан строкой с одинарными кавычками.
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return {}
+
+    if isinstance(raw, str):
+        raw = ast.literal_eval(raw)
+
+    if not isinstance(raw, dict):
+        raise ValueError("passback_params должен быть словарём")
+
+    return raw
+
+
+def parse_and_validate_records(raw_data):
+    logging.info("Началась обработка данных")
+    records = []
+
+    for idx, item in enumerate(raw_data, start=1):
+        try:
+            if not isinstance(item, dict):
+                raise ValueError("запись не является словарём")
+
+            user_id = item.get("lti_user_id")
+            if not isinstance(user_id, str) or not user_id.strip():
+                raise ValueError("некорректный lti_user_id")
+            if len(user_id) > 255:
+                raise ValueError("слишком длинный lti_user_id")
+
+            attempt_type = item.get("attempt_type")
+            if attempt_type not in ("run", "submit"):
+                raise ValueError("неизвестный attempt_type")
+
+            is_correct = item.get("is_correct")
+            if "is_correct" not in item:
+                raise ValueError("отсутствует is_correct")
+
+            if attempt_type == "run" and is_correct is not None:
+                raise ValueError("для run значение is_correct должно быть None")
+
+            if attempt_type == "submit" and not isinstance(is_correct, bool):
+                raise ValueError("для submit значение is_correct должно быть bool")
+
+            created_at_raw = item.get("created_at")
+            if not isinstance(created_at_raw, str) or len(created_at_raw) < 19:
+                raise ValueError("некорректный created_at")
+
+            created_at = datetime.fromisoformat(
+                created_at_raw.replace("Z", "+00:00")
+            )
+
+            # В базе храним время в UTC без часового пояса.
+            if created_at.tzinfo is not None:
+                created_at = created_at.astimezone(timezone.utc).replace(tzinfo=None)
+
+            passback = parse_passback_params(item.get("passback_params"))
+
+            oauth_consumer_key = passback.get("oauth_consumer_key")
+            lis_result_sourcedid = passback.get("lis_result_sourcedid")
+            lis_outcome_service_url = passback.get("lis_outcome_service_url")
+
+            for key in ("oauth_consumer_key", "lis_result_sourcedid",
+                        "lis_outcome_service_url"):
+                value = passback.get(key)
+                if value is not None and not isinstance(value, str):
+                    raise ValueError(f"некорректный тип поля {key}")
+
+            if oauth_consumer_key is not None and len(oauth_consumer_key) > 255:
+                raise ValueError("слишком длинный oauth_consumer_key")
+
+            records.append((
+                user_id,
+                oauth_consumer_key,
+                lis_result_sourcedid,
+                lis_outcome_service_url,
+                is_correct,
+                attempt_type,
+                created_at
+            ))
+
+        except (ValueError, SyntaxError, TypeError) as error:
+            logging.warning("Запись %s пропущена: %s", idx, error)
+
+    logging.info(
+        "Обработка завершена. Валидных записей: %s из %s",
+        len(records), len(raw_data)
+    )
+    return records
+
+
+def load_to_postgres(records, db_config):
+    if not records:
+        logging.info("Нет записей для загрузки")
+        return
+
+    create_table_sql = """
+        CREATE TABLE IF NOT EXISTS user_attempts (
+            id SERIAL PRIMARY KEY,
+            user_id VARCHAR(255) NOT NULL,
+            oauth_consumer_key VARCHAR(255),
+            lis_result_sourcedid TEXT,
+            lis_outcome_service_url TEXT,
+            is_correct BOOLEAN,
+            attempt_type VARCHAR(50) NOT NULL,
+            created_at TIMESTAMP NOT NULL
+        );
+    """
+
+    # При повторной загрузке не вставляем полностью совпадающие записи.
+    insert_sql = """
+        WITH incoming (
+            user_id, oauth_consumer_key, lis_result_sourcedid,
+            lis_outcome_service_url, is_correct, attempt_type, created_at
+        ) AS (VALUES %s)
+        INSERT INTO user_attempts (
+            user_id, oauth_consumer_key, lis_result_sourcedid,
+            lis_outcome_service_url, is_correct, attempt_type, created_at
+        )
+        SELECT DISTINCT
+            i.user_id, i.oauth_consumer_key, i.lis_result_sourcedid,
+            i.lis_outcome_service_url, i.is_correct, i.attempt_type, i.created_at
+        FROM incoming i
+        WHERE NOT EXISTS (
+            SELECT 1
+            FROM user_attempts u
+            WHERE (u.user_id, u.oauth_consumer_key, u.lis_result_sourcedid,
+                   u.lis_outcome_service_url, u.is_correct, u.attempt_type,
+                   u.created_at)
+                IS NOT DISTINCT FROM
+                  (i.user_id, i.oauth_consumer_key, i.lis_result_sourcedid,
+                   i.lis_outcome_service_url, i.is_correct, i.attempt_type,
+                   i.created_at)
+        )
+        RETURNING id;
+    """
+
+    logging.info("Началось заполнение базы данных")
+    conn = None
+    try:
+        conn = psycopg2.connect(**db_config)
+
+        with conn:
+            with conn.cursor() as cursor:
+                cursor.execute(create_table_sql)
+
+                # execute_values вставляет данные пачками, а не по одной строке.
+                inserted = execute_values(
+                    cursor,
+                    insert_sql,
+                    records,
+                    template="(%s, %s, %s, %s, %s::boolean, %s, %s::timestamp)",
+                    page_size=1000,
+                    fetch=True
+                )
+
+        logging.info(
+            "Загрузка завершена. Добавлено: %s, пропущено повторов: %s",
+            len(inserted), len(records) - len(inserted)
+        )
+
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def main():
+    setup_logging(LOG_DIR)
+    logging.info("Запуск скрипта")
+
+    try:
+        raw_data = fetch_data_from_api(API_URL, API_PARAMS)
+
+        if raw_data is None:
+            logging.error("Скрипт остановлен: данные не получены")
+            return 1
+
+        records = parse_and_validate_records(raw_data)
+        load_to_postgres(records, DB_CONFIG)
+
+    except Exception:
+        logging.exception("Ошибка при выполнении скрипта")
+        return 1
+
+    logging.info("Работа скрипта завершена")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
